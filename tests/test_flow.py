@@ -20,6 +20,7 @@ os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vrflow-")
 os.environ["VRSHUTDOWN_DRY_RUN"] = "1"
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from vrshutdown.app import Controller  # noqa: E402
@@ -52,9 +53,9 @@ def main() -> int:
     exe = platform_win.shutdown_exe()
     check("shutdown path is absolute",
           exe.lower().endswith("system32\\shutdown.exe"), exe)
-    check("normal shutdown args",
-          platform_win.shutdown_args(False, 3) ==
-          [exe, "/s", "/t", "3", "/c", "VR Shutdown Timer"],
+    # 「正常关机」不得走会隐含 /f 的 /t>0 形态；只保留 /t 0 的立即正常关机兜底。
+    check("normal shutdown args never imply force",
+          platform_win.shutdown_args(False, 3) == [exe, "/s", "/t", "0"],
           str(platform_win.shutdown_args(False, 3)))
     check("forced shutdown args",
           platform_win.shutdown_args(True, 5) ==
@@ -90,7 +91,86 @@ def main() -> int:
     check("cancel status message", "取消" in ctrl.window.status_label.text(),
           ctrl.window.status_label.text())
 
-    # ---------------------------------------------------------- 场景二：到点执行
+    # ---------------------------------------------------------- 场景二：到点执行（后台发指令）
+    print("[到点执行 - 后台线程]")
+    import threading
+
+    original_run_shutdown = platform_win.run_shutdown
+    worker_threads: list[str] = []
+    gap = {"max": 0.0, "last": time.monotonic()}
+
+    def slow_run_shutdown(force=False, grace=3):  # noqa: ANN001
+        worker_threads.append(threading.current_thread().name)
+        time.sleep(0.9)  # 模拟 shutdown.exe / 系统响应慢
+        return platform_win.ShutdownOutcome(True, False, "stub")
+
+    tick_timer = QTimer()
+    tick_timer.setInterval(50)
+
+    def _tick() -> None:
+        now = time.monotonic()
+        gap["max"] = max(gap["max"], now - gap["last"])
+        gap["last"] = now
+
+    tick_timer.timeout.connect(_tick)
+    platform_win.run_shutdown = slow_run_shutdown
+    tick_timer.start()
+    gap["last"] = time.monotonic()
+    try:
+        ctrl.start_task(target=time.time() + 0.6, mode="countdown", duration=0.6)
+        pump(app, 2.6)
+    finally:
+        tick_timer.stop()
+        platform_win.run_shutdown = original_run_shutdown
+    check("shutdown ran off the main thread",
+          bool(worker_threads) and worker_threads[0] != "MainThread", str(worker_threads))
+    check("ui event loop stayed responsive during slow shutdown",
+          gap["max"] < 0.5, "max gap %.2fs" % gap["max"])
+    check("result applied after background shutdown",
+          "关机指令已发出" in ctrl.window.status_label.text(),
+          ctrl.window.status_label.text())
+
+    # ---------------------------------------------------------- 场景二·补：发送期间取消
+    print("[发送期间取消]")
+    worker_started = {"flag": False}
+
+    def slow_ok_shutdown(force=False, grace=3):  # noqa: ANN001
+        worker_started["flag"] = True
+        time.sleep(0.5)
+        return platform_win.ShutdownOutcome(True, False, "stub")
+
+    abort_state = {"calls": 0, "ok": True}
+
+    def fake_abort() -> bool:
+        abort_state["calls"] += 1
+        return abort_state["ok"]
+
+    original_abort = platform_win.abort_shutdown
+    platform_win.run_shutdown = slow_ok_shutdown
+    platform_win.abort_shutdown = fake_abort
+    try:
+        ctrl.start_task(target=time.time() + 0.4, mode="countdown", duration=0.4)
+        deadline = time.time() + 2.5
+        while time.time() < deadline and not worker_started["flag"]:
+            app.processEvents()
+            time.sleep(0.02)
+        check("shutdown became in-flight", ctrl._shutdown_in_flight)
+        ctrl.cancel_task()
+        check("cancel during in-flight is deferred",
+              "撤回" in ctrl.window.status_label.text(),
+              ctrl.window.status_label.text())
+        pump(app, 1.2)
+    finally:
+        platform_win.run_shutdown = original_run_shutdown
+        platform_win.abort_shutdown = original_abort
+    check("cancel during in-flight aborts once issued",
+          abort_state["calls"] == 1 and not ctrl._shutdown_issued,
+          "calls=%s issued=%s" % (abort_state["calls"], ctrl._shutdown_issued))
+    check("withdrawn status shown after abort",
+          "已撤回" in ctrl.window.status_label.text(),
+          ctrl.window.status_label.text())
+
+    # ---------------------------------------------------------- 场景三：到点执行（dry-run）
     print("[到点执行 - 自动删除]")
     ctrl.start_task(target=time.time() + 2, mode="countdown", duration=2.0)
     pump(app, 4.0)

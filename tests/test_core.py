@@ -167,8 +167,15 @@ def _restore_run_value(value: str) -> None:
 
 
 def test_shutdown_branches() -> None:
-    """run_shutdown 的返回码/兜底分支。
+    """run_shutdown 的分支契约。
 
+    契约（对应设置里的「正常关机 / 强制关机」与「发出指令后的宽限时间」）：
+      - 正常关机不得走 `/t N>0` 的 shutdown.exe（Windows 文档：/t>0 时隐含 /f，
+        会强制结束未保存的程序）。正常模式走 InitiateSystemShutdownExW(force=0)，
+        保留系统倒计时且可被 `shutdown /a` 撤回；API 不可用时退回
+        `shutdown.exe /s /t 0`（立即正常关机，不带 /f）。
+      - 强制关机走 `shutdown.exe /s /f /t grace`，失败退回 API(force=True)。
+      - 不再把正常关机自动升级为强制关机。
     全程用桩替换 _run 与 initiate_shutdown_api，**绝不会真的关机**。
     """
     print("[shutdown]")
@@ -176,6 +183,8 @@ def test_shutdown_branches() -> None:
 
     codes: list[int | None] = []
     calls: list[list[str]] = []
+    api_calls: list[tuple[bool, int]] = []
+    api_ok = [True]
     original_run = platform_win._run
     original_api = platform_win.initiate_shutdown_api
 
@@ -183,43 +192,97 @@ def test_shutdown_branches() -> None:
         calls.append(list(args))
         return codes.pop(0) if codes else None
 
+    def fake_api(force=False, grace=3):  # noqa: ANN001
+        api_calls.append((bool(force), int(grace)))
+        return api_ok[0]
+
     try:
         platform_win._run = fake_run
+        platform_win.initiate_shutdown_api = fake_api
 
+        # 正常关机：API(force=False) 成功，不调用 shutdown.exe
+        calls.clear()
+        api_calls.clear()
+        api_ok[0] = True
+        outcome = platform_win.run_shutdown(force=False, grace=5)
+        check("normal path uses non-forced API",
+              outcome.ok and not outcome.escalated and api_calls == [(False, 5)],
+              "%s api=%s" % (outcome, api_calls))
+        check("normal path never calls shutdown.exe when API works",
+              calls == [], str(calls))
+
+        # 正常关机：API 失败 → 退回 shutdown.exe /s /t 0（不带 /f）
+        calls.clear()
+        api_calls.clear()
+        api_ok[0] = False
         codes[:] = [0]
         outcome = platform_win.run_shutdown(force=False, grace=5)
-        check("success path", outcome.ok and not outcome.escalated, str(outcome))
-        check("uses absolute shutdown path",
+        check("normal fallback uses shutdown.exe without /f",
+              outcome.ok and not outcome.escalated and len(calls) == 1
+              and "/f" not in calls[0] and calls[0][1:4] == ["/s", "/t", "0"],
+              "%s calls=%s" % (outcome, calls))
+        check("fallback uses absolute shutdown path",
               calls[0][0].lower().endswith("shutdown.exe"), calls[0][0])
 
-        codes[:] = [1190]
+        # 正常关机：API 与 shutdown.exe 都失败 → 明确报失败，不升级为强制
         calls.clear()
+        api_calls.clear()
+        api_ok[0] = False
+        codes[:] = [5]
         outcome = platform_win.run_shutdown(force=False, grace=5)
-        check("already-scheduled counts as success",
-              outcome.ok and not outcome.escalated, str(outcome))
-        check("no escalation retry after 1190", len(calls) == 1, str(calls))
+        check("normal failure does not escalate to forced",
+              not outcome.ok and not outcome.escalated
+              and len(calls) == 1 and "/f" not in calls[0],
+              "%s calls=%s" % (outcome, calls))
 
-        codes[:] = [5, 0]
+        # 强制关机：shutdown.exe /f /t grace 成功
         calls.clear()
-        outcome = platform_win.run_shutdown(force=False, grace=5)
-        check("escalation is reported", outcome.ok and outcome.escalated, str(outcome))
-        check("escalation retried with /f", "/f" in calls[1], str(calls))
-
-        codes[:] = [5, 5]
-        calls.clear()
-        platform_win.initiate_shutdown_api = lambda force=False, grace=3: True
-        outcome = platform_win.run_shutdown(force=False, grace=5)
-        check("api fallback is used", outcome.ok, str(outcome))
-
-        codes[:] = [5, 5]
-        platform_win.initiate_shutdown_api = lambda force=False, grace=3: False
-        outcome = platform_win.run_shutdown(force=False, grace=5)
-        check("failure is reported", not outcome.ok and not outcome.escalated, str(outcome))
-
+        api_calls.clear()
         codes[:] = [0]
+        outcome = platform_win.run_shutdown(force=True, grace=7)
+        check("forced path uses shutdown.exe with /f",
+              outcome.ok and not outcome.escalated and "/f" in calls[0]
+              and "7" in calls[0] and api_calls == [],
+              "%s calls=%s api=%s" % (outcome, calls, api_calls))
+
+        # 强制关机：1190（已有排队的关机）视为成功
+        calls.clear()
+        api_calls.clear()
+        codes[:] = [1190]
         outcome = platform_win.run_shutdown(force=True, grace=1)
-        check("forced path skips retry", outcome.ok and not outcome.escalated, str(outcome))
+        check("forced already-scheduled counts as success",
+              outcome.ok and not outcome.escalated, str(outcome))
+
+        # 强制关机：shutdown.exe 失败 → API(force=True) 兜底
+        calls.clear()
+        api_calls.clear()
+        codes[:] = [5]
+        api_ok[0] = True
+        outcome = platform_win.run_shutdown(force=True, grace=3)
+        check("forced api fallback keeps force flag",
+              outcome.ok and not outcome.escalated and (True, 3) in api_calls,
+              "%s api=%s" % (outcome, api_calls))
+
+        # 强制关机：都失败 → 报失败
+        calls.clear()
+        api_calls.clear()
+        codes[:] = [5]
+        api_ok[0] = False
+        outcome = platform_win.run_shutdown(force=True, grace=3)
+        check("forced failure is reported",
+              not outcome.ok and not outcome.escalated, str(outcome))
+
+        # dry-run：两条路径都不执行任何真实调用
+        os.environ["VRSHUTDOWN_DRY_RUN"] = "1"
+        calls.clear()
+        api_calls.clear()
+        o1 = platform_win.run_shutdown(force=False, grace=5)
+        o2 = platform_win.run_shutdown(force=True, grace=5)
+        check("dry-run skips all real calls",
+              o1.ok and o2.ok and not calls and not api_calls,
+              "calls=%s api=%s" % (calls, api_calls))
     finally:
+        os.environ.pop("VRSHUTDOWN_DRY_RUN", None)
         platform_win._run = original_run
         platform_win.initiate_shutdown_api = original_api
         check("stubs removed", platform_win._run is original_run)
