@@ -317,11 +317,19 @@ SHUTDOWN_OK_CODES = (0, 1190)
 
 
 def shutdown_args(force: bool = False, grace: int = 3) -> list[str]:
-    """构造 shutdown.exe 参数。"""
+    """构造 shutdown.exe 参数。
+
+    注意：按 Windows 文档，只要 /t 大于 0，shutdown.exe 就会隐含 /f
+    （强制结束程序、不提示未保存内容）。因此「正常关机」不能走 `/t N>0`
+    的 shutdown.exe——它实际上和强制关机没区别；正常关机由
+    InitiateSystemShutdownExW(force=0) 发起。这里的非强制形态只保留
+    `/t 0` 的立即正常关机，作为 API 不可用时的兜底（不带 /f、不带 /c）。
+    """
     args = [shutdown_exe(), "/s"]
     if force:
-        args.append("/f")
-    args += ["/t", str(max(0, int(grace))), "/c", SHUTDOWN_COMMENT]
+        args += ["/f", "/t", str(max(0, int(grace))), "/c", SHUTDOWN_COMMENT]
+    else:
+        args += ["/t", "0"]
     return args
 
 
@@ -365,41 +373,46 @@ def run_shutdown(force: bool = False, grace: int = 3) -> ShutdownOutcome:
     """发出关机指令。grace 为留给用户/程序自身的宽限秒数。
 
     实现要点：
-      1. 优先使用系统自带 shutdown.exe，并检查**真实返回码**；
-      2. 「正常关机」被程序阻止时，会带 /f 重试一次（这是 1.1.0 修的核心
-         问题），但**结果会如实上报**——escalated=True，界面必须告诉用户
-         已经变成强制关机，而不是悄悄强杀别人的未保存文档；
-      3. shutdown.exe 完全不可用时，退回系统 API，并保留可取消的倒计时。
+      1. 「正常关机」（force=False）：调用 InitiateSystemShutdownExW(..., force=0,
+         timeout=grace)，由系统显示倒计时、不强制结束程序（应用仍可保存/阻止），
+         倒计时期间可被 `shutdown /a` 撤回。不能用 `shutdown.exe /s /t grace`：
+         /t>0 时它隐含 /f，名义上的「正常关机」也会强杀未保存的程序。
+         若 API 不可用，退回 `shutdown.exe /s /t 0`（立即正常关机，不带 /f）。
+      2. 「强制关机」（force=True）：`shutdown.exe /s /f /t grace`，失败退回
+         API(force=1)。
+      3. 不再把「正常关机失败」自动升级为强制关机：那会在用户没选择强制的
+         情况下强杀程序；失败应如实上报（ok=False），由界面明确提示。
     """
     if not IS_WINDOWS:
         return ShutdownOutcome(False, False, "当前系统不支持关机操作")
     if dry_run():
-        _safe_print("[dry-run] 跳过关机命令: %s" % " ".join(shutdown_args(force, grace)))
+        if force:
+            plan = " ".join(shutdown_args(True, grace))
+        else:
+            plan = "InitiateSystemShutdownExW(timeout=%d, force=0)" % max(0, int(grace))
+        _safe_print("[dry-run] 跳过关机命令: %s" % plan)
         return ShutdownOutcome(True, False, "dry-run：未真正执行关机")
 
-    # 第一发：按用户设定执行
-    code = _run(shutdown_args(force, grace))
-    if code in SHUTDOWN_OK_CODES:
-        return ShutdownOutcome(True, False, "已按设定排入关机队列")
-
-    # 第二发：正常关机失败时，带 /f 再试一次（强制结束阻止关机的进程）。
-    escalated = False
-    effective_force = force
     if not force:
-        escalated = True
-        effective_force = True
-        force_code = _run(shutdown_args(True, grace))
-        if force_code in SHUTDOWN_OK_CODES:
-            return ShutdownOutcome(True, True, "正常关机被阻止，已升级为强制关机")
+        # 第一发：系统 API 正常关机（保留宽限倒计时、不强制关应用、可 shutdown /a 撤回）
+        if initiate_shutdown_api(force=False, grace=grace):
+            return ShutdownOutcome(
+                True, False, "已发起正常关机，系统将在 %d 秒后关机" % max(0, int(grace))
+            )
+        # 兜底：shutdown.exe 立即正常关机（/t 0 时不隐含 /f）
+        code = _run(shutdown_args(False, 0))
+        if code in SHUTDOWN_OK_CODES:
+            return ShutdownOutcome(True, False, "系统 API 不可用，已改用 shutdown.exe 正常关机（立即）")
+        diag.log("正常关机失败: API 返回 False，shutdown.exe 返回 %r" % (code,))
+        return ShutdownOutcome(False, False, "系统拒绝了关机指令")
 
-    # 最后兜底：直接调用系统 API（带 timeout，仍可被 shutdown /a 取消）
-    if initiate_shutdown_api(force=effective_force, grace=grace):
-        detail = "shutdown.exe 不可用，已改用系统 API 关机"
-        if effective_force:
-            detail += "（强制）"
-        return ShutdownOutcome(True, escalated, detail)
-
-    diag.log("关机失败: shutdown.exe 返回 %r，API 兜底也失败" % (code,))
+    # 强制关机：按用户设定带 /f 与宽限时间
+    code = _run(shutdown_args(True, grace))
+    if code in SHUTDOWN_OK_CODES:
+        return ShutdownOutcome(True, False, "已按设定排入关机队列（强制）")
+    if initiate_shutdown_api(force=True, grace=grace):
+        return ShutdownOutcome(True, False, "shutdown.exe 不可用，已改用系统 API 强制关机")
+    diag.log("强制关机失败: shutdown.exe 返回 %r，API 兜底也失败" % (code,))
     return ShutdownOutcome(False, False, "系统拒绝了关机指令")
 
 
@@ -482,12 +495,16 @@ def _enable_shutdown_privilege() -> bool:
 
 
 def initiate_shutdown_api(force: bool = False, grace: int = 3) -> bool:
-    """用 Windows API 关机（shutdown.exe 不可用时的兜底方案）。
+    """用 Windows API 发起带倒计时的关机。
+
+    force=False 时这是「正常关机」的主路径：dwForceAppsClosed=0 让应用
+    正常保存/退出（必要时阻止关机），dwTimeout=grace 保留可取消的倒计时；
+    force=True 时作为 shutdown.exe 不可用的兜底（强制）。两种情况都可以用
+    `shutdown /a` 撤回。
 
     旧实现调用 ExitWindowsEx，会**立刻**关机：既不遵守用户设置的宽限时间，
     也没有任何可以反悔的窗口。这里改用 InitiateSystemShutdownExW，
-    把 grace 作为系统倒计时传进去——即使走到兜底路径，用户依然能用
-    「取消定时 / shutdown /a」救回来。
+    把 grace 作为系统倒计时传进去，即使用 API 也能撤回。
     """
     if not IS_WINDOWS:
         return False

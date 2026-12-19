@@ -10,7 +10,7 @@ from typing import Any
 
 APP_NAME = "VRShutdownTimer"
 APP_DISPLAY_NAME = "VR 定时关机"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 THEMES = ("dark", "light")
 MODES = ("countdown", "clock")
