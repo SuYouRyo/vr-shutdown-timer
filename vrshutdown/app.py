@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QTimer, Qt
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
@@ -42,6 +43,9 @@ class _PowerEventFilter(QAbstractNativeEventFilter):
 
 
 class Controller(QObject):
+    # 后台线程发完关机指令后，把 (ShutdownOutcome, grace) 传回主线程处理。
+    shutdown_finished = Signal(object)
+
     def __init__(self, qapp: QApplication, enable_tray: bool = True) -> None:
         super().__init__()
         self.qapp = qapp
@@ -69,12 +73,15 @@ class Controller(QObject):
         self._force_quit = False
         self._tray_hint_shown = False
         self._shutdown_issued = False
+        self._shutdown_in_flight = False
+        self._cancel_when_issued = False
         self._skip_final_save = False
         self._last_tooltip = ""
         self._last_tooltip_at = 0.0
 
         self.scheduler.reminder_due.connect(self._on_reminder)
         self.scheduler.fired.connect(self._on_fired)
+        self.shutdown_finished.connect(self._on_shutdown_outcome)
 
         # 监听系统电源广播，唤醒后立即重新评估任务（S0 下 QTimer 可能被挂起）
         self._power_filter = _PowerEventFilter(self)
@@ -123,9 +130,11 @@ class Controller(QObject):
 
     def _update_tray_menu(self) -> None:
         if self._tray_menu is not None:
-            # 关机指令已经发出、但系统还在倒计时时，托盘里的「取消」依然要可用，
-            # 否则用户在最后几秒里就失去了唯一的挽救入口。
-            self.act_cancel.setEnabled(self.scheduler.is_active() or self._shutdown_issued)
+            # 关机指令已经发出（或正在发送）、但系统还在倒计时时，托盘里的
+            # 「取消」依然要可用，否则用户在最后几秒里就失去了唯一的挽救入口。
+            self.act_cancel.setEnabled(
+                self.scheduler.is_active() or self._shutdown_issued or self._shutdown_in_flight
+            )
 
     def _notify(self, message: str, title: str = APP_DISPLAY_NAME, critical: bool = False) -> None:
         if self.tray is not None:
@@ -161,6 +170,11 @@ class Controller(QObject):
         self._notify("将在 %s 关机" % format_moment(_dt(task.target)))
 
     def cancel_task(self) -> None:
+        # 关机指令还在后台线程发送中：先记下取消意图，结果回到主线程后立即撤回。
+        if self._shutdown_in_flight:
+            self._cancel_when_issued = True
+            self.window.set_status("正在撤回关机指令…", "warn")
+            return
         # 若关机指令已经发出，尝试撤回 Windows 关机队列
         aborted = False
         if self._shutdown_issued:
@@ -186,9 +200,9 @@ class Controller(QObject):
         """系统电源事件回调：从休眠/现代待机恢复后立即重新评估任务。
 
         注意：本回调是在 QAbstractNativeEventFilter 里被调用的，也就是**正在处理
-        原生消息**。scheduler.poke() 可能立刻走到「到点执行」，而在那里会同步等待
-        shutdown.exe（最长数秒）、失败时还会弹出模态对话框——在原生事件过滤器里
-        做这些事是危险的（重入事件循环、界面卡死）。
+        原生消息**。scheduler.poke() 可能立刻走到「到点执行」，而重新评估会触发
+        关机流程（发指令，失败时还会弹出模态对话框）——在原生事件过滤器里做这些
+        事是危险的（重入事件循环、界面卡死）。
         所以这里只安排一个 0 延时定时器，把真正的评估推迟到事件循环的下一次迭代。
         """
         if event in (platform_win.PBT_APMRESUMESUSPEND, platform_win.PBT_APMRESUMEAUTOMATIC):
@@ -235,9 +249,40 @@ class Controller(QObject):
         self._close_reminder()
         # 任务已到点：不再需要阻止系统睡眠（而且系统马上就要关机了）
         platform_win.allow_sleep()
+        if self._shutdown_in_flight:
+            return
         force = bool(self.config.force_shutdown)
         grace = max(1, int(self.config.grace_seconds))
-        outcome = platform_win.run_shutdown(force=force, grace=grace)
+        # 发关机指令可能要等外部进程（shutdown.exe 最坏 10 秒超时、正常关机还要先
+        # 启用令牌权限），全部放在主线程会冻结界面与「取消」按钮；改到后台线程，
+        # 结果通过信号排队回到主线程再更新界面与配置。
+        self._shutdown_in_flight = True
+        self._cancel_when_issued = False
+        self._update_tray_menu()
+        self.window.set_status("正在发送关机指令…", "info")
+        self.show_window()
+        threading.Thread(
+            target=self._run_shutdown_worker,
+            args=(force, grace),
+            daemon=True,
+            name="shutdown-worker",
+        ).start()
+
+    def _run_shutdown_worker(self, force: bool, grace: int) -> None:
+        """后台线程：只负责发关机指令，不碰任何 Qt 控件或配置。"""
+        try:
+            outcome = platform_win.run_shutdown(force=force, grace=grace)
+        except Exception as exc:  # noqa: BLE001 - 后台线程异常必须回传，不能静默丢失
+            platform_win.diag.log("关机工作线程异常: %r" % (exc,))
+            outcome = platform_win.ShutdownOutcome(False, False, "关机指令执行异常")
+        self.shutdown_finished.emit((outcome, grace))
+
+    def _on_shutdown_outcome(self, payload) -> None:
+        """主线程：处理后台线程发完关机指令后的结果。"""
+        outcome, grace = payload
+        self._shutdown_in_flight = False
+        cancel_requested = self._cancel_when_issued
+        self._cancel_when_issued = False
         ok = outcome.ok
 
         # 无论成功与否，都先把「已触发」状态落盘：
@@ -249,12 +294,11 @@ class Controller(QObject):
         # 配置已在此处落盘，退出时不要再被界面上的旧值覆盖
         self._skip_final_save = True
 
-        self.window.refresh()
-        self._update_tray_menu()
-
         if not ok:
             # 关机指令没能排入队列：把窗口拉到最前并明确告知，
             # 而不是像旧版那样既弹「已发出」又什么都不发生。
+            self.window.refresh()
+            self._update_tray_menu()
             self.window.set_status("关机指令发送失败，请检查系统权限或安全软件拦截", "error")
             self.show_window()
             self._notify("关机指令发送失败，请检查系统权限或安全软件拦截", critical=True)
@@ -271,9 +315,19 @@ class Controller(QObject):
 
         self._shutdown_issued = True
 
+        if cancel_requested:
+            # 用户在指令发送期间已经点了取消：立即撤回，避免「点了取消还是关了机」。
+            if platform_win.abort_shutdown():
+                self._shutdown_issued = False
+                self.window.refresh()
+                self._update_tray_menu()
+                self.window.set_status("已撤回系统关机倒计时", "warn")
+                self._notify("已撤回系统关机倒计时")
+                return
+            platform_win.diag.log("发送期间用户请求取消，但 abort_shutdown 撤回失败")
+
         if outcome.escalated:
-            # 用户选的是「正常关机」，是被程序阻止后才升级为强制的：
-            # 必须明确告知，不能悄悄强杀别的程序里未保存的内容。
+            # 兼容保留：旧版正常关机被阻止后会升级为强制关机，这里仍需如实告知。
             message = "正常关机被其他程序阻止，已改为强制关机，系统将在 %d 秒后关机" % grace
             self.window.set_status(message, "warn")
             self._notify(message, critical=True)
@@ -282,6 +336,8 @@ class Controller(QObject):
             self.window.set_status(message, "warn")
             self._notify(message)
 
+        self.window.refresh()
+        self._update_tray_menu()
         # 不做 app.quit()：留在托盘里，用户仍可用「取消定时关机」撤回
         # （底层就是 shutdown /a）。系统真正关机时进程会被一起结束。
         self.show_window()
