@@ -1,12 +1,31 @@
-"""可复用的小控件：数字步进器（VR 友好的大加减按钮）。"""
+"""可复用的界面控件与绘制工具。
+
+  - Stepper：VR 友好的大按钮数字步进器；
+  - SegmentedControl：互斥分段按钮（主界面模式切换、设置里的关机方式/主题）；
+  - ProgressLine：计时卡底部的细进度条；
+  - paint_glow：在宿主窗口上叠一层随状态呼吸的径向氛围光。
+"""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
+import math
+import time
+from typing import Iterable, Sequence
+
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QRadialGradient
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QWidget,
+)
 
 BUTTON_SIZE = 52
 VALUE_WIDTH = 76
+SEGMENT_HEIGHT = 46
 
 
 class Stepper(QWidget):
@@ -124,3 +143,143 @@ class Stepper(QWidget):
         if delta:
             self._bump(1 if delta > 0 else -1)
         event.accept()
+
+
+class SegmentedControl(QWidget):
+    """一排互斥的大按钮（ModeButton 样式）。
+
+    主界面的「倒计时 / 指定时间」、设置里的「正常关机 / 强制关机」和
+    「深色 / 浅色」共用这一个实现。
+    """
+
+    changed = Signal(str)
+
+    def __init__(
+        self,
+        options: Sequence[tuple[str, str]],
+        current: str,
+        button_height: int = SEGMENT_HEIGHT,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._values = [value for value, _ in options]
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.buttons: dict[str, QPushButton] = {}
+        for value, label in options:
+            button = QPushButton(label)
+            button.setObjectName("ModeButton")
+            button.setCheckable(True)
+            button.setMinimumHeight(button_height)
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setChecked(value == current)
+            button.clicked.connect(lambda _=False, v=value: self.changed.emit(v))
+            self.group.addButton(button)
+            self.buttons[value] = button
+            layout.addWidget(button, 1)
+
+    def button(self, value: str) -> QPushButton | None:
+        return self.buttons.get(value)
+
+    def value(self) -> str:
+        for value, button in self.buttons.items():
+            if button.isChecked():
+                return value
+        return self._values[0]
+
+    def set_value(self, value: str) -> None:
+        button = self.buttons.get(value)
+        if button is not None:
+            button.setChecked(True)
+
+    def set_buttons_enabled(self, enabled: bool) -> None:
+        for button in self.buttons.values():
+            button.setEnabled(enabled)
+
+
+class ProgressLine(QWidget):
+    """计时卡底部的细进度条：任务进行中按已过比例填充，空闲时只留淡轨道。"""
+
+    def __init__(
+        self,
+        track: str = "#223252",
+        fill: str = "#38bdf8",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._fraction: float | None = None
+        self._track = QColor(track)
+        self._fill = QColor(fill)
+        self.setFixedHeight(6)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def set_colors(self, track: str, fill: str) -> None:
+        self._track = QColor(track)
+        self._fill = QColor(fill)
+        self.update()
+
+    def set_fraction(self, fraction: float | None) -> None:
+        if self._fraction != fraction:
+            self._fraction = fraction
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        rect = self.rect()
+        radius = rect.height() / 2.0
+        track = QColor(self._track)
+        if self._fraction is None:
+            # 空闲：只画一条淡淡的轨道，表示这里会显示进度
+            track.setAlpha(110)
+            painter.setBrush(track)
+            painter.drawRoundedRect(rect, radius, radius)
+            painter.end()
+            return
+        painter.setBrush(track)
+        painter.drawRoundedRect(rect, radius, radius)
+        width = int(round(rect.width() * max(0.0, min(1.0, self._fraction))))
+        if width > 0:
+            width = max(width, rect.height())
+            painter.setBrush(self._fill)
+            painter.drawRoundedRect(rect.adjusted(0, 0, -(rect.width() - width), 0), radius, radius)
+        painter.end()
+
+
+def paint_glow(
+    painter: QPainter,
+    host: QWidget,
+    target: QWidget,
+    colors: dict[str, str],
+    active: bool,
+    now: float | None = None,
+) -> None:
+    """在 host 上、target 控件背后叠一团径向氛围光。
+
+    颜色、基础透明度、呼吸幅度都取自调色板的 glow_* 键；运行中更亮、
+    呼吸更快。调用方需在 host 的 paintEvent 里先画好样式表背景再调用。
+    """
+    moment = time.time() if now is None else now
+    glow = QColor(colors["glow_active"] if active else colors["glow_idle"])
+    base = float(colors["glow_active_alpha"] if active else colors["glow_idle_alpha"])
+    amp = float(colors["glow_active_amp"] if active else colors["glow_idle_amp"])
+    speed = 2.2 if active else 1.1
+    glow.setAlpha(max(0, int(base + amp * math.sin(moment * speed))))
+
+    center = target.mapTo(host, target.rect().center())
+    radius = max(target.width() * 0.62, 300.0)
+    gradient = QRadialGradient(QPointF(center), radius)
+    gradient.setColorAt(0.0, glow)
+    fade = QColor(glow)
+    fade.setAlpha(0)
+    gradient.setColorAt(1.0, fade)
+    painter.setPen(Qt.NoPen)
+    painter.fillRect(host.rect(), gradient)
