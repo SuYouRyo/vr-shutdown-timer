@@ -6,15 +6,16 @@ import time
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
-    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyleOption,
     QVBoxLayout,
     QWidget,
 )
@@ -22,12 +23,14 @@ from PySide6.QtWidgets import (
 from .config import APP_DISPLAY_NAME
 from .icon import app_icon, power_pixmap
 from . import platform_win
+from .theme import palette
 from .util import clamp_window_size, format_hms, format_moment, humanize, next_occurrence
-from .widgets import Stepper
+from .widgets import ProgressLine, SegmentedControl, Stepper, paint_glow
 
 WINDOW_WIDTH = 620
 MIN_WINDOW_HEIGHT = 700
 PRESETS = ((15, "15 分钟"), (30, "30 分钟"), (60, "1 小时"), (120, "2 小时"))
+STATUS_KINDS = ("info", "warn", "error", "ok")
 
 
 class MainWindow(QWidget):
@@ -62,6 +65,7 @@ class MainWindow(QWidget):
         outer.setSpacing(0)
 
         content = QWidget()
+        content.setObjectName("ScrollContent")
         root = QVBoxLayout(content)
         root.setContentsMargins(26, 22, 26, 24)
         root.setSpacing(16)
@@ -77,7 +81,6 @@ class MainWindow(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll.viewport().setStyleSheet("background: transparent;")
         self._scroll.setWidget(content)
         outer.addWidget(self._scroll)
 
@@ -93,11 +96,18 @@ class MainWindow(QWidget):
         row.setSpacing(12)
 
         logo = QLabel()
-        logo.setPixmap(power_pixmap(30))
-        logo.setFixedSize(30, 30)
+        logo.setPixmap(power_pixmap(34))
+        logo.setFixedSize(34, 34)
 
         title = QLabel(APP_DISPLAY_NAME)
         title.setObjectName("TitleLabel")
+        eyebrow = QLabel("VR SHUTDOWN TIMER")
+        eyebrow.setObjectName("EyebrowLabel")
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(1)
+        title_col.addWidget(title)
+        title_col.addWidget(eyebrow)
 
         self.btn_settings = QPushButton("设置")
         self.btn_settings.setObjectName("GhostButton")
@@ -106,22 +116,27 @@ class MainWindow(QWidget):
         self.btn_settings.setCursor(Qt.PointingHandCursor)
 
         row.addWidget(logo)
-        row.addWidget(title)
+        row.addLayout(title_col)
         row.addStretch(1)
         row.addWidget(self.btn_settings)
         return row
 
     def _build_timer_card(self) -> QFrame:
         card = QFrame()
-        card.setObjectName("Card")
+        card.setObjectName("HeroCard")
+        self._timer_card = card
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(22, 20, 22, 20)
-        layout.setSpacing(8)
+        layout.setContentsMargins(26, 22, 26, 20)
+        layout.setSpacing(10)
 
         self.timer_label = QLabel("00:00:00")
         self.timer_label.setObjectName("TimerLabel")
         self.timer_label.setAlignment(Qt.AlignCenter)
         self.timer_label.setMinimumHeight(96)
+
+        self.progress_line = ProgressLine()
+        colors = palette(self.cfg.theme)
+        self.progress_line.set_colors(colors["border"], colors["timer_active"])
 
         self.sub_label = QLabel("当前时间")
         self.sub_label.setObjectName("SubLabel")
@@ -129,6 +144,7 @@ class MainWindow(QWidget):
         self.sub_label.setMinimumHeight(24)
 
         layout.addWidget(self.timer_label)
+        layout.addWidget(self.progress_line)
         layout.addWidget(self.sub_label)
         return card
 
@@ -139,24 +155,16 @@ class MainWindow(QWidget):
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(14)
 
-        # 模式切换
-        self.btn_mode_countdown = QPushButton("倒计时")
-        self.btn_mode_clock = QPushButton("指定时间")
-        self.mode_group = QButtonGroup(self)
-        self.mode_group.setExclusive(True)
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(10)
-        for button in (self.btn_mode_countdown, self.btn_mode_clock):
-            button.setObjectName("ModeButton")
-            button.setCheckable(True)
-            button.setMinimumHeight(50)
-            button.setFocusPolicy(Qt.NoFocus)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            self.mode_group.addButton(button)
-            mode_row.addWidget(button, 1)
-        self.btn_mode_countdown.setChecked(True)
-        layout.addLayout(mode_row)
+        # 模式切换（与设置里的分段按钮共用 SegmentedControl）
+        self.mode_switch = SegmentedControl(
+            [("countdown", "倒计时"), ("clock", "指定时间")],
+            self._mode,
+            button_height=50,
+        )
+        self.mode_switch.changed.connect(lambda value: self.set_mode(value))
+        self.btn_mode_countdown = self.mode_switch.button("countdown")
+        self.btn_mode_clock = self.mode_switch.button("clock")
+        layout.addWidget(self.mode_switch)
 
         # 设定区域（两种模式高度一致）
         self.stack = QStackedWidget()
@@ -252,14 +260,13 @@ class MainWindow(QWidget):
     def _build_status(self) -> QLabel:
         self.status_label = QLabel("")
         self.status_label.setObjectName("StatusLabel")
+        self.status_label.setProperty("kind", "info")
         self.status_label.setAlignment(Qt.AlignCenter)
         self.status_label.setMinimumHeight(24)
         return self.status_label
 
     # ------------------------------------------------------------------ 信号
     def _connect_signals(self) -> None:
-        self.btn_mode_countdown.clicked.connect(lambda: self.set_mode("countdown"))
-        self.btn_mode_clock.clicked.connect(lambda: self.set_mode("clock"))
         self.btn_settings.clicked.connect(self.ctrl.show_settings)
         self.btn_start.clicked.connect(self._on_start)
         self.btn_cancel.clicked.connect(self.ctrl.cancel_task)
@@ -297,8 +304,7 @@ class MainWindow(QWidget):
         if mode not in ("countdown", "clock"):
             mode = "countdown"
         self._mode = mode
-        self.btn_mode_countdown.setChecked(mode == "countdown")
-        self.btn_mode_clock.setChecked(mode == "clock")
+        self.mode_switch.set_value(mode)
         self.stack.setCurrentIndex(0 if mode == "countdown" else 1)
         if save:
             self.cfg.last_mode = mode
@@ -355,6 +361,11 @@ class MainWindow(QWidget):
             self._set_sub_text(
                 "目标 %s · 还剩 %s" % (format_moment(target_dt), humanize(remaining))
             )
+            duration = float(getattr(task, "duration", 0.0) or 0.0)
+            if duration > 0:
+                self.progress_line.set_fraction(max(0.0, min(1.0, 1.0 - remaining / duration)))
+            else:
+                self.progress_line.set_fraction(None)
             self._set_inputs_enabled(False)
             self.btn_start.setEnabled(False)
             self.btn_cancel.setEnabled(True)
@@ -364,11 +375,30 @@ class MainWindow(QWidget):
             current = datetime.now()
             self._set_timer_text(current.strftime("%H:%M:%S"), "idle")
             self._set_sub_text(current.strftime("%Y年%m月%d日") + " · 未设置定时关机")
+            self.progress_line.set_fraction(None)
             self._set_inputs_enabled(True)
             self.btn_start.setEnabled(True)
             self.btn_cancel.setEnabled(False)
             self._set_button_text(self.btn_start, "开始定时关机")
             self._update_preview()
+        # 让计时卡背后的氛围光跟着状态与时间重绘（呼吸效果）
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        """先画样式表背景，再在计时卡背后叠一团随状态呼吸的径向光晕。"""
+        option = QStyleOption()
+        option.initFrom(self)
+        painter = QPainter(self)
+        self.style().drawPrimitive(QStyle.PE_Widget, option, painter, self)
+        if hasattr(self, "_timer_card"):
+            paint_glow(
+                painter,
+                self,
+                self._timer_card,
+                palette(self.cfg.theme),
+                active=self._timer_state == "active",
+            )
+        painter.end()
 
     @staticmethod
     def _set_button_text(button: QPushButton, text: str) -> None:
@@ -400,13 +430,15 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------ 状态文本
     def set_status(self, text: str, kind: str = "info") -> None:
+        """更新底部状态文字；颜色由 QSS 的 kind 动态属性决定，不写内联样式。"""
+        if kind not in STATUS_KINDS:
+            kind = "info"
         self._status_kind = kind
-        colors = {"error": "#ef4444", "warn": "#f59e0b", "info": ""}
-        color = colors.get(kind, "")
-        if color:
-            self.status_label.setStyleSheet("color: %s; font-weight: 600;" % color)
-        else:
-            self.status_label.setStyleSheet("")
+        if self.status_label.property("kind") != kind:
+            self.status_label.setProperty("kind", kind)
+            style = self.status_label.style()
+            style.unpolish(self.status_label)
+            style.polish(self.status_label)
         self.status_label.setText(text)
 
     # ------------------------------------------------------------------ 动作
@@ -433,6 +465,8 @@ class MainWindow(QWidget):
     def apply_theme_refresh(self) -> None:
         """主题切换后重新应用窗口标志与样式状态。"""
         self.apply_window_flags()
+        colors = palette(self.cfg.theme)
+        self.progress_line.set_colors(colors["border"], colors["timer_active"])
         self._timer_state = ""
         task = self.ctrl.scheduler.task()
         self._set_timer_text(
