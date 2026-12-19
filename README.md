@@ -6,9 +6,6 @@
 界面按 VR 环境（SteamVR 桌面视图 + 手柄射线/鼠标）重新设计：**大字号、大按钮、  
 深色高对比主题、极简布局**，主界面只保留倒计时、时间设置和两个主按钮。
 
-> **📦 下载安装包** → [最新版本 Releases](https://github.com/SuYouRyo/vr-shutdown-timer/releases/latest)  
-> 双击安装，不需要管理员权限、不弹 UAC，自动创建桌面与开始菜单快捷方式。
-
 ![主界面](screenshots/main-idle-dark.png)
 
 ---
@@ -64,8 +61,7 @@
 
 ### 方式一：安装包（推荐）
 
-从 [Releases 页面](https://github.com/SuYouRyo/vr-shutdown-timer/releases/latest) 下载
-`VRShutdownTimer-Setup-<版本>.exe`，双击运行。这是 **NSIS** 做的标准 Windows  
+下载 `VRShutdownTimer-Setup-<版本>.exe`，双击运行。这是 **NSIS** 做的标准 Windows  
 安装向导（Steam 的安装器也是 NSIS）：欢迎页 → 许可协议 → 选择组件 → 选择目录 →  
 进度条 → 完成页，可直接勾选「立即运行」。
 
@@ -115,19 +111,23 @@ VRShutdownTimer-Setup-1.2.0.exe /S /D="D:\Tools\VRShutdownTimer"
   防止系统进入现代待机（S0），避免 SteamVR 断流、头显黑屏；任务取消/结束/退出后自动恢复。
 - 系统若仍因电源计划等被强制进入 S0，程序监听 `WM_POWERBROADCAST` 电源广播，  
   唤醒后**立即**用绝对时间戳重新评估任务（`QTimer` 被挂起也不影响补执行）。
-- 到点优先调用系统自带的 `shutdown.exe`（用 `%SystemRoot%\System32` 下的**绝对路径**，  
-  避免 PATH 被劫持或损坏）：
+- 到点按设置里的「关机方式」分别处理（`shutdown.exe` 用 `%SystemRoot%\System32` 下的**绝对路径**，避免 PATH 被劫持或损坏）：
   ```
-  正常关机：shutdown /s /t <宽限秒数> /c "VR Shutdown Timer"
+  正常关机：InitiateSystemShutdownExW(force=0, timeout=<宽限秒数>)
+           （系统 API 不可用时退回：shutdown /s /t 0 —— 立即正常关机，不带 /f）
   强制关机：shutdown /s /f /t <宽限秒数> /c "VR Shutdown Timer"
+           （shutdown.exe 不可用时退回 InitiateSystemShutdownExW(force=1)）
   ```
-- **真实返回码判定**：`0` 和 `1190`（"已有排队的关机"）都算成功；其余才是失败。  
-  只有失败时才升级处理，并在界面上**明确告知**。
-- **抗"程序阻止关机"**：正常关机遇阻时自动带 `/f` 重试一次；  
-  由于这是用户没选的强制行为，程序会弹通知说明"已升级为强制关机"。
-- **兜底不突兀**：`shutdown.exe` 完全不可用时退回系统 API  
-  `InitiateSystemShutdownExW`（先启用 `SeShutdownPrivilege`），  
-  并把宽限时间作为系统倒计时传进去——**兜底路径同样可以取消**。
+  注意：按 Windows 文档，`shutdown.exe` 只要 `/t > 0` 就会**隐含 `/f`**，所以正常关机
+  不能走 `/t <宽限秒数>` 的 `shutdown.exe`（那等于强制关机）；它直接调用
+  `InitiateSystemShutdownExW`（先启用 `SeShutdownPrivilege`），由系统显示倒计时，
+  应用仍可正常保存/阻止，倒计时期间可被 `shutdown /a` 撤回。
+- **真实返回码判定**（强制关机路径）：`shutdown.exe` 返回 `0` 和 `1190`（"已有排队的关机"）都算成功；
+  API 路径以 `InitiateSystemShutdownExW` 的返回值判定。失败时如实上报并在界面弹窗说明。
+- **不静默升级为强制**：正常关机不会因为失败或应用阻止就自动改成 `/f` 强杀；
+  若应用阻止关机，由 Windows 显示阻止界面，由用户决定是否强制。
+- **后台发送**：关机指令在后台线程发出，`shutdown.exe` 卡住或系统响应慢也不会冻结界面，
+  「取消定时 / 托盘取消」在发送期间和发出后的倒计时内都可用。
 - **不依赖任务计划程序**，不注册任何计划任务。
 - 取消 = 程序自身取消计时 + 必要时执行 `shutdown /a` 撤回系统队列。
 
@@ -267,8 +267,8 @@ vr-shutdown-timer/
 │  ├─ make_version_info.py    # 由 APP_VERSION 生成 exe 版本资源
 │  └─ screenshot.py           # 渲染各界面 PNG，检查排版
 ├─ tests/
-│  ├─ test_core.py            # 核心逻辑自测（63 项，含关机返回码分支、恢复边界、日志轮转）
-│  └─ test_flow.py            # 端到端流程自测（23 项，dry-run，绝不关机）
+│  ├─ test_core.py            # 核心逻辑自测（64 项，含关机方式契约、恢复边界、日志轮转）
+│  └─ test_flow.py            # 端到端流程自测（30 项，dry-run，绝不关机）
 ├─ VRShutdownTimer.spec           # 单文件配置
 ├─ VRShutdownTimer-portable.spec  # 便携目录配置
 ├─ build.ps1 / build.bat          # 打包脚本
@@ -280,9 +280,10 @@ vr-shutdown-timer/
 ## 自测与排版检查
 
 ```powershell
-python tests/test_core.py        # 63 项：时间格式、配置校验、自启、调度、返回码分支、
+python tests/test_core.py        # 64 项：时间格式、配置校验、自启、调度、关机方式契约、
                                  #       恢复边界（剩 3 秒 / 配置损坏）、日志轮转
-python tests/test_flow.py        # 23 项：提醒弹窗、取消、到点执行、自动删除、时钟模式
+python tests/test_flow.py        # 30 项：提醒弹窗、取消、后台发指令、发送期取消、到点执行、
+                                 #       自动删除、时钟模式
 python tools/screenshot.py       # 输出 screenshots/*.png（深色 + 浅色）
 ```
 
@@ -346,6 +347,17 @@ A：先卸载（卸载时选择不保留设置），再手动删掉 `%APPDATA%\V
 ---
 
 ## 更新日志
+
+### 1.3.1 — 修正「正常关机」实际强制与到点阻塞界面
+
+1. **「正常关机」不再隐含强制**：Windows 文档规定 `shutdown.exe` 在 `/t > 0` 时隐含 `/f`，
+   旧版 `shutdown /s /t <宽限秒数>` 实际上会强杀未保存的程序。现在正常关机改走
+   `InitiateSystemShutdownExW(force=0, timeout=宽限秒数)`（系统倒计时、不强制、可 `shutdown /a` 撤回），
+   只有 API 不可用时才退回 `shutdown.exe /s /t 0`（立即正常关机，不带 `/f`）。
+2. **不再把正常关机自动升级为强制**：旧版「正常失败 → `/f` 重试」既不会真正捕获应用阻止关机
+   （那发生在排程成功之后），又会在失败时悄悄强杀程序；现在正常关机失败只如实上报。
+3. **到点发指令不再阻塞界面**：关机指令放到后台线程执行，结果经 Qt 信号回到主线程更新界面与配置；
+   发送期间点「取消」会在指令发出后立即撤回（`shutdown /a`）。
 
 ### 1.3.0 — 修复 VR 睡眠场景与可感知度
 

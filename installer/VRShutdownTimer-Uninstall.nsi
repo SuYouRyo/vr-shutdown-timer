@@ -97,4 +97,3 @@ Section
   ; 卸载器自己正被占用，交给一个隐藏的 cmd 等我们退出后收尾
   ExecShell "" '"$SYSDIR\cmd.exe" /c timeout /t 2 /nobreak >nul & rmdir /s /q "$INSTDIR"' SW_HIDE
 SectionEnd
-
