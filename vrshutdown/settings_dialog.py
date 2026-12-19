@@ -7,7 +7,6 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QButtonGroup,
     QCheckBox,
     QDialog,
     QFileDialog,
@@ -21,11 +20,10 @@ from PySide6.QtWidgets import (
 )
 
 from . import platform_win
-from .widgets import Stepper
+from .widgets import SEGMENT_HEIGHT, SegmentedControl, Stepper
 
 DIALOG_WIDTH = 580
 CHECK_HEIGHT = 40
-SEGMENT_HEIGHT = 46
 BUTTON_HEIGHT = 54
 
 
@@ -36,43 +34,6 @@ def _check_box(text: str, checked: bool) -> QCheckBox:
     box.setCursor(Qt.PointingHandCursor)
     box.setFocusPolicy(Qt.NoFocus)
     return box
-
-
-class _Segmented(QWidget):
-    """两个互斥的大按钮，用于主题 / 关机方式选择。"""
-
-    def __init__(self, options: list[tuple[str, str]], current: str, parent=None) -> None:
-        super().__init__(parent)
-        self._values = [value for value, _ in options]
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
-
-        self._group = QButtonGroup(self)
-        self._group.setExclusive(True)
-        self._buttons: dict[str, QPushButton] = {}
-        for value, label in options:
-            button = QPushButton(label)
-            button.setObjectName("ModeButton")
-            button.setCheckable(True)
-            button.setMinimumHeight(SEGMENT_HEIGHT)
-            button.setFocusPolicy(Qt.NoFocus)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setChecked(value == current)
-            self._group.addButton(button)
-            self._buttons[value] = button
-            layout.addWidget(button, 1)
-
-    def value(self) -> str:
-        for value, button in self._buttons.items():
-            if button.isChecked():
-                return value
-        return self._values[0]
-
-    def set_value(self, value: str) -> None:
-        button = self._buttons.get(value)
-        if button is not None:
-            button.setChecked(True)
 
 
 class SettingsDialog(QDialog):
@@ -95,6 +56,7 @@ class SettingsDialog(QDialog):
         root.addWidget(title)
 
         body = QWidget()
+        body.setObjectName("ScrollContent")
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(14)
@@ -108,7 +70,6 @@ class SettingsDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.viewport().setStyleSheet("background: transparent;")
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
         root.addLayout(self._build_buttons())
@@ -243,9 +204,10 @@ class SettingsDialog(QDialog):
         self.chk_block_sleep = _check_box(
             "倒计时期间阻止系统睡眠（防头显黑屏，推荐）", self.cfg.block_sleep
         )
-        self.seg_shutdown = _Segmented(
+        self.seg_shutdown = SegmentedControl(
             [("normal", "正常关机"), ("force", "强制关机")],
             "force" if self.cfg.force_shutdown else "normal",
+            button_height=SEGMENT_HEIGHT,
         )
         hint = QLabel("强制关机会直接结束未保存的程序，请谨慎使用。")
         hint.setObjectName("HintLabel")
@@ -276,9 +238,10 @@ class SettingsDialog(QDialog):
         self.chk_autodelete = _check_box(
             "任务执行后自动删除（不勾选则保留设定）", self.cfg.auto_delete_task
         )
-        self.seg_theme = _Segmented(
+        self.seg_theme = SegmentedControl(
             [("dark", "深色"), ("light", "浅色")],
             self.cfg.theme,
+            button_height=SEGMENT_HEIGHT,
         )
         theme_row = QWidget()
         row_layout = QHBoxLayout(theme_row)
